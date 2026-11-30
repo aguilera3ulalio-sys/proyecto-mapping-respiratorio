@@ -1,0 +1,581 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<title>Sistema respiratorio · animación para mapping</title>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+  html, body { margin: 0; height: 100%; background: #000; overflow: hidden; }
+  body { cursor: none; }
+  canvas { display: block; }
+  #help {
+    position: fixed; left: 24px; top: 24px; max-width: 440px; display: none;
+    color: #ddd; background: rgba(18, 18, 18, .92); border: 1px solid #333;
+    border-radius: 10px; padding: 16px 20px; cursor: auto;
+    font: 14px/1.55 Inter, "Segoe UI", Roboto, Arial, sans-serif;
+  }
+  #help h1 { font-size: 16px; margin: 0 0 8px; color: #fff; }
+  #help kbd { display: inline-block; min-width: 18px; padding: 0 5px; margin-right: 6px; text-align: center;
+    border: 1px solid #555; border-radius: 4px; background: #222; color: #fff; font: 12px/20px monospace; }
+  #help p { margin: 4px 0; }
+  #help .note { color: #999; margin-top: 10px; font-size: 13px; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="help">
+  <h1>Sistema respiratorio · controles</h1>
+  <p><kbd>H</kbd>mostrar u ocultar esta ayuda</p>
+  <p><kbd>Espacio</kbd>pausa</p>
+  <p><kbd>←</kbd><kbd>→</kbd>retroceder o adelantar 5 s</p>
+  <p><kbd>1</kbd>a<kbd>6</kbd>ir a cada escena</p>
+  <p><kbd>R</kbd>orientación: cabeza a la izquierda, arriba o a la derecha</p>
+  <p><kbd>F</kbd>espejo (si el proyector invierte la imagen)</p>
+  <p><kbd>L</kbd>etiquetas &nbsp; <kbd>C</kbd>títulos de escena &nbsp; <kbd>G</kbd>cuadrícula de calibración</p>
+  <p>Doble clic: pantalla completa</p>
+  <p class="note">Arrastra el archivo de la narración (WAV o MP3) sobre la ventana y la animación se sincroniza con la voz desde el inicio.</p>
+</div>
+<script>
+'use strict';
+
+// ---------- Opciones (también por URL: ?orient=izq|arriba|der&labels=0&captions=0&t=30) ----------
+const P = new URLSearchParams(location.search);
+const RENDER = P.has('render');
+const FIX_W = +P.get('w') || 0, FIX_H = +P.get('h') || 0;
+const ORIENTS = ['izq', 'arriba', 'der'];
+const state = {
+  orient: ORIENTS.includes(P.get('orient')) ? P.get('orient') : 'izq',
+  flip: P.get('flip') === '1',
+  labels: P.get('labels') !== '0',
+  captions: P.get('captions') !== '0',
+  grid: P.get('grid') === '1',
+  paused: false,
+};
+
+const cv = document.getElementById('c');
+const g = cv.getContext('2d');
+const FONT = 'Inter, "Segoe UI", Roboto, Arial, sans-serif';
+
+// ---------- Utilidades ----------
+const clamp = (x, a = 0, b = 1) => Math.max(a, Math.min(b, x));
+const smooth = x => x * x * (3 - 2 * x);
+const ease = x => (x < 0.5 ? 2 * x * x : 1 - Math.pow(-2 * x + 2, 2) / 2);
+const lerp = (a, b, k) => a + (b - a) * k;
+const frac = x => x - Math.floor(x);
+function rgba(hex, a) {
+  const n = parseInt(hex.slice(1), 16);
+  return `rgba(${n >> 16},${(n >> 8) & 255},${n & 255},${a})`;
+}
+function mixHex(h1, h2, k) {
+  const a = parseInt(h1.slice(1), 16), b = parseInt(h2.slice(1), 16);
+  const r = Math.round(lerp(a >> 16, b >> 16, k)), gg = Math.round(lerp((a >> 8) & 255, (b >> 8) & 255, k)), bb = Math.round(lerp(a & 255, b & 255, k));
+  return '#' + ((1 << 24) + (r << 16) + (gg << 8) + bb).toString(16).slice(1);
+}
+
+// ---------- Colores ----------
+const C = {
+  air: '#6fd6ff',      // vías aéreas
+  o2: '#4fc3ff',       // aire con oxígeno
+  co2: '#b892ff',      // dióxido de carbono
+  lung: '#ff6f91',     // pulmones
+  blood: '#ff4d5e',    // sangre / capilares
+  dia: '#ffb347',      // diafragma
+  heart: '#ff3b4e',
+  body: '#2457d6',
+};
+
+// ---------- Guion y escenas (segundos) ----------
+const TOTAL = 125;
+const SCENES = [
+  { a: 0,   b: 15,  t: 'El sistema respiratorio',      s: 'Lleva oxígeno a la sangre y saca el dióxido de carbono' },
+  { a: 15,  b: 35,  t: 'Vías respiratorias superiores', s: 'Nariz, faringe y laringe: calientan, humedecen y filtran el aire' },
+  { a: 35,  b: 55,  t: 'Tráquea y bronquios',           s: 'El aire baja y se reparte hacia cada pulmón' },
+  { a: 55,  b: 80,  t: 'Inspiración',                   s: 'El diafragma baja, las costillas suben y los pulmones se llenan' },
+  { a: 80,  b: 105, t: 'Intercambio gaseoso',           s: 'En los alvéolos el oxígeno pasa a la sangre' },
+  { a: 105, b: 125, t: 'Espiración',                    s: 'El diafragma sube y el aire con dióxido de carbono sale' },
+];
+// Qué se resalta en cada escena (lo demás queda tenue)
+const FOCUS = [['all'], ['upper'], ['trachea', 'bronchi'], ['diaphragm', 'lungs'], ['alveoli', 'lungs'], ['all']];
+// Intensidad de las partículas de aire por escena
+const PART = [0.35, 1, 1, 0.75, 0.3, 1];
+// Ritmo respiratorio: [inicio, fin, segundos por respiración]. Suma un número entero de ciclos (28) para que el bucle no salte.
+const RHYTHM = [[0, 55, 4], [55, 80, 6.25], [80, 105, 4], [105, 125, 5]];
+
+function sw(i, t) {            // peso (0–1) de la escena i en el tiempo t, con fundido de 1.2 s
+  const s = SCENES[i], f = 1.2;
+  return smooth(clamp((t - s.a) / f + 0.5)) * smooth(clamp((s.b - t) / f + 0.5));
+}
+function emph(name, t) {
+  let m = 0;
+  for (let i = 0; i < SCENES.length; i++) {
+    if (FOCUS[i].includes('all') || FOCUS[i].includes(name)) m = Math.max(m, sw(i, t));
+  }
+  return 0.28 + 0.72 * m;
+}
+function phaseAt(t) {
+  let ph = 0;
+  for (const [a, b, p] of RHYTHM) { if (t <= a) break; ph += (Math.min(t, b) - a) / p; }
+  return ph;
+}
+
+// ---------- Geometría (coordenadas lógicas: 900 × 1200, cabeza arriba, vista desde el proyector) ----------
+const LW = 900, LH = 1200;
+const AN = { x: 450, y: 556 };    // punto fijo de la expansión pulmonar (carina)
+const CARINA = [450, 556];
+
+const P_RLUNG = new Path2D('M 340 500 C 270 520 200 600 180 720 C 165 820 160 920 175 1000 C 230 1015 330 1005 415 985 C 425 900 430 760 425 640 C 420 570 395 510 340 500 Z');
+const P_LLUNG = new Path2D('M 560 500 C 620 515 690 590 715 710 C 735 810 740 910 728 990 C 670 1008 600 1005 545 980 C 565 930 575 870 560 820 C 545 785 505 770 482 740 C 478 660 488 560 560 500 Z');
+const P_FISS = new Path2D('M 185 700 C 260 780 340 880 405 985 M 276 802 C 330 790 380 776 426 770 M 712 690 C 650 780 590 880 552 984');
+const P_BODY = new Path2D('M 400 255 L 400 370 C 330 385 200 400 130 430 C 100 445 95 480 100 520 L 120 760 C 140 900 190 1000 205 1150 L 695 1150 C 710 1000 760 900 780 760 L 800 520 C 805 480 800 445 770 430 C 700 400 570 385 500 370 L 500 255 Z');
+const P_HEAD = new Path2D(); P_HEAD.ellipse(450, 150, 92, 118, 0, 0, Math.PI * 2);
+const P_NOSE = new Path2D('M 450 108 C 442 130 432 148 432 160 Q 450 172 468 160 C 468 148 458 130 450 108 Z');
+const P_NASAL = new Path2D(); P_NASAL.ellipse(436, 138, 11, 30, 0, 0, Math.PI * 2); P_NASAL.ellipse(464, 138, 11, 30, 0, 0, Math.PI * 2);
+const P_PHAR = new Path2D(); P_PHAR.roundRect(437, 176, 26, 152, 12);
+const P_LAR = new Path2D('M 425 330 L 475 330 L 466 378 L 434 378 Z');
+const P_CORDS = new Path2D('M 440 342 L 450 366 L 460 342');
+const P_TRACH = new Path2D(); P_TRACH.rect(436, 378, 28, 178);
+const P_RINGS = new Path2D(); for (let y = 388; y < 552; y += 13) { P_RINGS.moveTo(438, y); P_RINGS.lineTo(462, y); }
+const P_HEART = new Path2D(); P_HEART.ellipse(505, 872, 62, 82, -0.55, 0, Math.PI * 2);
+function diaphragmPath(d) {
+  return new Path2D(`M 120 ${1100 + d} C 170 ${1015 + d} 260 ${1000 + d} 330 ${1017 + d} C 380 ${1028 + d} 420 ${1050 + d} 450 ${1053 + d} C 480 ${1050 + d} 520 ${1033 + d} 570 ${1020 + d} C 640 ${1005 + d} 730 ${1020 + d} 780 ${1105 + d}`);
+}
+
+// Árbol bronquial generado con semilla fija (siempre igual)
+function rng(seed) { return () => { seed = (seed * 1664525 + 1013904223) >>> 0; return seed / 4294967296; }; }
+const BR = [];      // ramas {x1,y1,x2,y2,w,depth}
+const LEAVES = [];  // {path:[[x,y]...], side}
+(function buildTree() {
+  g.setTransform(1, 0, 0, 1, 0, 0);
+  const inside = (p, x, y) => [[0, 0], [12, 0], [-12, 0], [0, 12], [0, -12]].every(([dx, dy]) => g.isPointInPath(p, x + dx, y + dy));
+  const R = rng(20261129);
+  function grow(x, y, ang, len, w, depth, path, side, lung) {
+    ang = clamp(ang, -2.3, 2.3);
+    let ex = x + Math.sin(ang) * len, ey = y + Math.cos(ang) * len, k = 0;
+    while (!inside(lung, ex, ey) && k < 7) { len *= 0.72; ex = x + Math.sin(ang) * len; ey = y + Math.cos(ang) * len; k++; }
+    BR.push({ x1: x, y1: y, x2: ex, y2: ey, w, depth });
+    const np = path.concat([[ex, ey]]);
+    if (depth >= 5) { LEAVES.push({ path: np, side }); return; }
+    const spread = 0.36 + R() * 0.24;
+    grow(ex, ey, ang - spread, len * (0.70 + R() * 0.1), w * 0.66, depth + 1, np, side, lung);
+    grow(ex, ey, ang + spread, len * (0.70 + R() * 0.1), w * 0.66, depth + 1, np, side, lung);
+  }
+  grow(CARINA[0], CARINA[1], -0.6, 88, 15, 0, [CARINA], 'der', P_RLUNG);   // bronquio principal derecho
+  grow(CARINA[0], CARINA[1], 0.95, 105, 14, 0, [CARINA], 'izq', P_LLUNG);  // bronquio principal izquierdo
+})();
+
+// Partículas de aire: nariz → faringe → laringe → tráquea → bronquios → alvéolo
+const UPPER = [[450, 162], [450, 176], [450, 250], [450, 330], [450, 378], CARINA];
+const N_UP = UPPER.length - 1;
+const PARTS = [];
+(function buildParticles() {
+  const R = rng(7);
+  for (let i = 0; i < 170; i++) {
+    const leaf = LEAVES[(i * 7) % LEAVES.length];
+    const pts = UPPER.concat(leaf.path.slice(1));
+    const cum = [0];
+    for (let k = 1; k < pts.length; k++) cum.push(cum[k - 1] + Math.hypot(pts[k][0] - pts[k - 1][0], pts[k][1] - pts[k - 1][1]));
+    PARTS.push({ pts, cum, u: R(), j: (R() - 0.5) * 14, r: 3.6 + R() * 2.2 });
+  }
+})();
+function along(pr, p) {
+  const L = pr.cum[pr.cum.length - 1] * p;
+  let k = 1; while (k < pr.cum.length - 1 && pr.cum[k] < L) k++;
+  const a = pr.pts[k - 1], b = pr.pts[k], seg = pr.cum[k] - pr.cum[k - 1] || 1;
+  const q = clamp((L - pr.cum[k - 1]) / seg);
+  return [lerp(a[0], b[0], q), lerp(a[1], b[1], q), k - 1];
+}
+
+// Lupa de alvéolos
+const MAG = { x: 285, y: 742, r: 128 };
+const ALV = [[0, -22], [-44, -4], [44, -4], [-26, -58], [26, -58], [-62, -40], [62, -40]];
+const CAP = [[-150, 60], [-50, 30], [50, 62], [150, 36]];
+function bez(P, u) {
+  const v = 1 - u;
+  return [v * v * v * P[0][0] + 3 * v * v * u * P[1][0] + 3 * v * u * u * P[2][0] + u * u * u * P[3][0],
+          v * v * v * P[0][1] + 3 * v * v * u * P[1][1] + 3 * v * u * u * P[2][1] + u * u * u * P[3][1]];
+}
+const MAG_LEAF = (() => {
+  let best = null, bd = 1e9;
+  for (const L of LEAVES) { const e = L.path[L.path.length - 1]; const dd = Math.hypot(e[0] - 330, e[1] - 905); if (dd < bd) { bd = dd; best = e; } }
+  return best;
+})();
+
+// ---------- Vista: encaja el dibujo lógico en la pantalla ----------
+let M = null, SC = 1, PX = 1;
+function setView() {
+  const W = cv.width, H = cv.height;
+  const rot = state.orient === 'izq' ? -1 : state.orient === 'der' ? 1 : 0;
+  const bw = rot ? LH : LW, bh = rot ? LW : LH;
+  SC = Math.min(W / bw, H / bh) * 0.94;
+  PX = H / 1080;
+  g.setTransform(1, 0, 0, 1, 0, 0);
+  g.translate(W / 2, H / 2);
+  g.rotate(rot * Math.PI / 2);
+  g.scale(SC * (state.flip ? -1 : 1), SC);
+  g.translate(-LW / 2, -LH / 2);
+  M = g.getTransform();
+}
+const toScr = (x, y) => { const p = M.transformPoint(new DOMPoint(x, y)); return [p.x, p.y]; };
+
+function resize() {
+  const dpr = RENDER ? 1 : Math.min(2, window.devicePixelRatio || 1);
+  const w = FIX_W || innerWidth, h = FIX_H || innerHeight;
+  cv.width = Math.round(w * dpr); cv.height = Math.round(h * dpr);
+  cv.style.width = w + 'px'; cv.style.height = h + 'px';
+}
+
+// ---------- Dibujo ----------
+function strokeGlow(path, color, width, alpha, blur) {
+  g.save();
+  g.globalAlpha = alpha; g.strokeStyle = color; g.lineWidth = width;
+  g.lineCap = 'round'; g.lineJoin = 'round';
+  g.shadowColor = color; g.shadowBlur = (blur || 14) * SC;
+  g.stroke(path);
+  g.restore();
+}
+function fillA(path, color, alpha) { g.save(); g.globalAlpha = alpha; g.fillStyle = color; g.fill(path); g.restore(); }
+function arrow(x, y, dx, dy, len, color, alpha) {
+  if (alpha < 0.01) return;
+  const ex = x + dx * len, ey = y + dy * len, h = 16;
+  const p = new Path2D();
+  p.moveTo(x, y); p.lineTo(ex, ey);
+  p.moveTo(ex - dx * h - dy * h * 0.7, ey - dy * h + dx * h * 0.7);
+  p.lineTo(ex, ey);
+  p.lineTo(ex - dx * h + dy * h * 0.7, ey - dy * h - dx * h * 0.7);
+  strokeGlow(p, color, 6, alpha, 10);
+}
+
+function draw(t) {
+  t = ((t % TOTAL) + TOTAL) % TOTAL;
+  g.setTransform(1, 0, 0, 1, 0, 0);
+  g.globalCompositeOperation = 'source-over';
+  g.globalAlpha = 1;
+  g.fillStyle = '#000';
+  g.fillRect(0, 0, cv.width, cv.height);
+  setView();
+
+  // Respiración
+  const ph = phaseAt(t), c = frac(ph), inh = c < 0.4;
+  const b = inh ? ease(c / 0.4) : 1 - ease((c - 0.4) / 0.6);
+  const sx = 1 + 0.045 * b, sy = 1 + 0.10 * b, d = 44 * b;
+  const tf = (x, y) => [AN.x + (x - AN.x) * sx, AN.y + (y - AN.y) * sy];
+  const lungXf = () => { g.translate(AN.x, AN.y); g.scale(sx, sy); g.translate(-AN.x, -AN.y); };
+
+  const eUp = emph('upper', t), eTr = emph('trachea', t), eBr = emph('bronchi', t);
+  const eLu = emph('lungs', t), eDi = emph('diaphragm', t);
+  const rev = t < 35 ? 0 : clamp((t - 35.5) / 9) * 6.2;   // crecimiento del árbol bronquial
+  const labels = [];
+
+  // 1. Torso iluminado (introducción)
+  const intro = sw(0, t);
+  if (intro > 0.01) {
+    fillA(P_BODY, C.body, 0.20 * intro);
+    fillA(P_HEAD, C.body, 0.14 * intro);
+  }
+
+  // 2. Corazón (contexto, late a ~72 lpm)
+  const beat = Math.pow(Math.max(0, Math.sin(t * Math.PI * 2 * 1.2)), 6);
+  g.save();
+  g.translate(505, 872); g.scale(1 + 0.04 * beat, 1 + 0.04 * beat); g.translate(-505, -872);
+  const eHe = 0.22 + 0.3 * sw(4, t);
+  fillA(P_HEART, C.heart, 0.22 * eHe + 0.12 * beat * eHe);
+  strokeGlow(P_HEART, C.heart, 3, 0.55 * eHe, 8);
+  g.restore();
+
+  // 3. Pulmones
+  g.save(); lungXf();
+  for (const lp of [P_RLUNG, P_LLUNG]) {
+    fillA(lp, C.lung, (0.16 + 0.08 * b) * eLu);
+    strokeGlow(lp, C.lung, 5, 0.95 * eLu, 16);
+  }
+  strokeGlow(P_FISS, C.lung, 2.2, 0.55 * eLu, 6);
+
+  // 4. Árbol bronquial
+  if (rev > 0.01) {
+    g.lineCap = 'round';
+    for (const br of BR) {
+      const a = clamp(rev - br.depth) * eBr;
+      if (a < 0.01) continue;
+      g.globalAlpha = 0.22 * a; g.strokeStyle = C.air; g.lineWidth = br.w * 2.2;
+      g.beginPath(); g.moveTo(br.x1, br.y1); g.lineTo(br.x2, br.y2); g.stroke();
+      g.globalAlpha = 0.95 * a; g.lineWidth = Math.max(2, br.w * 0.75);
+      g.stroke();
+    }
+    g.globalAlpha = 1;
+  }
+  g.restore();
+
+  // 5. Vías superiores y tráquea
+  fillA(P_NASAL, C.air, 0.14 * eUp); strokeGlow(P_NASAL, C.air, 2.5, 0.85 * eUp, 10);
+  fillA(P_NOSE, C.air, 0.2 * eUp);  strokeGlow(P_NOSE, C.air, 3, 0.95 * eUp, 12);
+  fillA(P_PHAR, C.air, 0.18 * eUp); strokeGlow(P_PHAR, C.air, 3, 0.95 * eUp, 12);
+  fillA(P_LAR, C.air, 0.2 * eUp);   strokeGlow(P_LAR, C.air, 3, 0.95 * eUp, 12);
+  strokeGlow(P_CORDS, C.air, 2.5, 0.8 * eUp, 6);
+  fillA(P_TRACH, C.air, 0.16 * eTr); strokeGlow(P_TRACH, C.air, 3, 0.95 * eTr, 12);
+  strokeGlow(P_RINGS, C.air, 2, 0.6 * eTr, 4);
+
+  // 6. Diafragma
+  const PD = diaphragmPath(d);
+  strokeGlow(PD, C.dia, 20, 0.18 * eDi, 20);
+  strokeGlow(PD, C.dia, 9, 0.95 * eDi, 16);
+
+  // 7. Flechas de movimiento (inspiración / espiración)
+  const aIn = sw(3, t), aOut = sw(5, t);
+  const arrA = Math.max(aIn, aOut * (inh ? 0 : 1)) * (inh ? smooth(clamp(c / 0.12)) : smooth(clamp((c - 0.4) / 0.1)));
+  if (arrA > 0.01) {
+    if (inh) {
+      arrow(290, 1100 + d, 0, 1, 52, C.dia, arrA); arrow(610, 1095 + d, 0, 1, 52, C.dia, arrA);
+      arrow(150, 800, -1, 0, 50, C.lung, arrA * aIn); arrow(752, 800, 1, 0, 50, C.lung, arrA * aIn);
+    } else {
+      arrow(290, 1165 + d, 0, -1, 52, C.dia, arrA); arrow(610, 1160 + d, 0, -1, 52, C.dia, arrA);
+      arrow(95, 800, 1, 0, 50, C.lung, arrA * aIn); arrow(807, 800, -1, 0, 50, C.lung, arrA * aIn);
+    }
+  }
+
+  // 8. Partículas de aire
+  let pw = 0, ws = 0;
+  for (let i = 0; i < SCENES.length; i++) { const w = sw(i, t); pw += w * PART[i]; ws += w; }
+  pw = ws > 0 ? pw / ws : 0;
+  const s = inh ? c / 0.4 : (c - 0.4) / 0.6;
+  g.save();
+  g.globalCompositeOperation = 'lighter';
+  for (const pr of PARTS) {
+    let p = s * 1.5 - pr.u * 0.5;
+    if (!inh) p = 1 - p;
+    if (p <= 0 || p >= 1) continue;
+    let [x, y, k] = along(pr, p);
+    let vis = 1;
+    if (k >= N_UP) { vis = clamp(rev - (k - N_UP)); [x, y] = tf(x, y); x += pr.j * 0.25; }
+    else x += pr.j * (k >= 1 ? 0.55 : 0.2);
+    const a = pw * vis * Math.pow(Math.sin(Math.PI * p), 0.4);
+    if (a < 0.02) continue;
+    const col = inh ? C.o2 : C.co2;
+    g.globalAlpha = 0.25 * a; g.fillStyle = col;
+    g.beginPath(); g.arc(x, y, pr.r * 2.4, 0, Math.PI * 2); g.fill();
+    g.globalAlpha = 0.95 * a;
+    g.beginPath(); g.arc(x, y, pr.r, 0, Math.PI * 2); g.fill();
+  }
+  g.restore();
+
+  // 9. Lupa de alvéolos e intercambio gaseoso
+  const m = sw(4, t);
+  if (m > 0.01) {
+    const mk = smooth(clamp(m * 1.15));
+    const [lx, ly] = tf(MAG_LEAF[0], MAG_LEAF[1]);
+    // línea que une la lupa con un bronquiolo
+    const ang = Math.atan2(ly - MAG.y, lx - MAG.x);
+    const ex = MAG.x + Math.cos(ang) * MAG.r * mk, ey = MAG.y + Math.sin(ang) * MAG.r * mk;
+    const ln = new Path2D(); ln.moveTo(lx, ly); ln.lineTo(ex, ey);
+    strokeGlow(ln, '#bff1ff', 2.5, 0.9 * m, 6);
+    g.save();
+    g.beginPath(); g.arc(MAG.x, MAG.y, MAG.r * mk, 0, Math.PI * 2);
+    g.globalAlpha = 0.93 * m; g.fillStyle = '#000'; g.fill();
+    g.clip();
+    g.translate(MAG.x, MAG.y); g.scale(mk, mk);
+    g.globalAlpha = m;
+    // conducto alveolar
+    const duct = new Path2D(); duct.moveTo(0, -150); duct.lineTo(0, -60);
+    strokeGlow(duct, C.air, 14, 0.85 * m, 8);
+    // capilar
+    const cap = new Path2D(); cap.moveTo(...CAP[0]); cap.bezierCurveTo(...CAP[1], ...CAP[2], ...CAP[3]);
+    strokeGlow(cap, C.blood, 26, 0.8 * m, 12);
+    g.save(); g.setLineDash([10, 16]); g.lineDashOffset = -t * 60;
+    g.globalAlpha = 0.7 * m; g.strokeStyle = '#ffb3bb'; g.lineWidth = 4; g.stroke(cap); g.restore();
+    // alvéolos
+    const ar = 26 * (1 + 0.08 * b);
+    for (const [ax, ay] of ALV) {
+      const ap = new Path2D(); ap.arc(ax, ay, ar, 0, Math.PI * 2);
+      fillA(ap, C.air, 0.16 * m); strokeGlow(ap, C.air, 3, 0.95 * m, 8);
+    }
+    // O2: del alvéolo a la sangre (azul → rojo)
+    g.globalCompositeOperation = 'lighter';
+    for (let k = 0; k < 12; k++) {
+      const q = frac(t / 2.6 + k / 12);
+      const [ax, ay] = ALV[k % ALV.length];
+      const u0 = 0.12 + 0.62 * frac(k * 0.37);
+      const Q = bez(CAP, u0);
+      let x, y, col;
+      if (q < 0.5) { const e = ease(q / 0.5); x = lerp(ax, Q[0], e); y = lerp(ay, Q[1], e); col = mixHex(C.o2, C.blood, clamp((q - 0.38) / 0.12)); }
+      else { const P2 = bez(CAP, Math.min(1, u0 + (q - 0.5) * 0.6)); x = P2[0]; y = P2[1]; col = C.blood; }
+      const a = m * Math.sin(Math.PI * q);
+      g.globalAlpha = a; g.fillStyle = col; g.beginPath(); g.arc(x, y, 6, 0, Math.PI * 2); g.fill();
+    }
+    // CO2: de la sangre al alvéolo (violeta)
+    for (let k = 0; k < 8; k++) {
+      const q = frac(t / 3.1 + k / 8 + 0.31);
+      const [ax, ay] = ALV[(k * 3) % ALV.length];
+      const Q = bez(CAP, 0.18 + 0.6 * frac(k * 0.53));
+      const e = ease(clamp(q / 0.7));
+      const a = m * Math.sin(Math.PI * q);
+      g.globalAlpha = a; g.fillStyle = C.co2; g.beginPath(); g.arc(lerp(Q[0], ax, e), lerp(Q[1], ay, e), 5.5, 0, Math.PI * 2); g.fill();
+    }
+    g.restore();
+    const ring = new Path2D(); ring.arc(MAG.x, MAG.y, MAG.r * mk, 0, Math.PI * 2);
+    strokeGlow(ring, '#bff1ff', 3, 0.95 * m, 10);
+    const am = clamp((m - 0.5) * 2);
+    labels.push({ a: [MAG.x, MAG.y - 66 * mk], o: [MAG.x - 40, MAG.y - 170], text: 'Alvéolos', alpha: am });
+    labels.push({ a: [MAG.x + 100 * mk, MAG.y + 42 * mk], o: [MAG.x + 165, MAG.y + 120], text: 'Capilar', alpha: am });
+  }
+
+  // 10. Etiquetas
+  const lab = (name, ax, ay, ox, oy, text) => {
+    const e = emph(name, t);
+    labels.push({ a: [ax, ay], o: [ax + ox, ay + oy], text, alpha: clamp((e - 0.55) / 0.35) });
+  };
+  lab('upper', 462, 140, 105, -10, 'Nariz');
+  lab('upper', 463, 250, 105, 0, 'Faringe');
+  lab('upper', 475, 352, 105, 0, 'Laringe');
+  lab('trachea', 464, 470, 100, 0, 'Tráquea');
+  if (rev > 1) { const [bx, by] = tf(405, 615); lab('bronchi', bx, by, -125, -55, 'Bronquios'); }
+  { const [rx, ry] = tf(205, 880); lab('lungs', rx, ry, -120, 0, 'Pulmón derecho'); }
+  { const [qx, qy] = tf(705, 880); lab('lungs', qx, qy, 120, 0, 'Pulmón izquierdo'); }
+  lab('diaphragm', 175, 1048 + d, -80, 70, 'Diafragma');
+  if (state.labels) drawLabels(labels);
+
+  // 11. Títulos de escena
+  if (state.captions) drawCaptions(t, inh);
+
+  // 12. Calibración
+  if (state.grid) drawGrid();
+
+  // 13. Fundido de entrada y salida del bucle
+  const gf = smooth(clamp(t / 1.2)) * smooth(clamp((TOTAL - t) / 1.2));
+  if (gf < 1) {
+    g.setTransform(1, 0, 0, 1, 0, 0); g.globalAlpha = 1 - gf; g.fillStyle = '#000';
+    g.fillRect(0, 0, cv.width, cv.height); g.globalAlpha = 1;
+  }
+}
+
+function drawLabels(list) {
+  g.save();
+  g.setTransform(1, 0, 0, 1, 0, 0);
+  g.font = `600 ${Math.round(22 * PX)}px ${FONT}`;
+  g.textAlign = 'center'; g.textBaseline = 'middle';
+  for (const L of list) {
+    if (L.alpha < 0.02) continue;
+    const [ax, ay] = toScr(...L.a), [tx, ty] = toScr(...L.o);
+    const dx = tx - ax, dy = ty - ay, len = Math.hypot(dx, dy) || 1;
+    const w = g.measureText(L.text).width;
+    const stop = Math.min(len - 4, Math.abs(dx) / len * (w / 2 + 10 * PX) + Math.abs(dy) / len * 16 * PX + 6 * PX);
+    g.globalAlpha = 0.8 * L.alpha;
+    g.strokeStyle = '#ffffff'; g.lineWidth = 1.6 * PX;
+    g.beginPath(); g.moveTo(ax, ay); g.lineTo(ax + dx * (1 - stop / len), ay + dy * (1 - stop / len)); g.stroke();
+    g.fillStyle = '#ffffff'; g.beginPath(); g.arc(ax, ay, 3.5 * PX, 0, Math.PI * 2); g.fill();
+    g.globalAlpha = L.alpha;
+    g.lineWidth = 6 * PX; g.strokeStyle = 'rgba(0,0,0,0.9)'; g.lineJoin = 'round';
+    g.strokeText(L.text, tx, ty);
+    g.fillText(L.text, tx, ty);
+  }
+  g.restore();
+}
+
+function drawCaptions(t, inh) {
+  g.save();
+  g.setTransform(1, 0, 0, 1, 0, 0);
+  const H = cv.height, x = 44 * PX;
+  g.textAlign = 'left'; g.textBaseline = 'alphabetic';
+  for (let i = 0; i < SCENES.length; i++) {
+    const w = sw(i, t);
+    if (w < 0.02) continue;
+    g.globalAlpha = w;
+    g.fillStyle = '#ffffff';
+    g.font = `700 ${Math.round(34 * PX)}px ${FONT}`;
+    g.fillText(SCENES[i].t, x, H - 104 * PX);
+    g.fillStyle = '#c9d3e0';
+    g.font = `400 ${Math.round(21 * PX)}px ${FONT}`;
+    g.fillText(SCENES[i].s, x, H - 70 * PX);
+  }
+  // Estado y leyenda
+  g.globalAlpha = 0.95;
+  g.font = `600 ${Math.round(18 * PX)}px ${FONT}`;
+  let cx = x;
+  const item = (col, text) => {
+    g.fillStyle = col; g.beginPath(); g.arc(cx + 7 * PX, H - 42 * PX, 7 * PX, 0, Math.PI * 2); g.fill();
+    g.fillStyle = '#e8edf3'; g.fillText(text, cx + 20 * PX, H - 36 * PX);
+    cx += 20 * PX + g.measureText(text).width + 26 * PX;
+  };
+  item(inh ? C.o2 : C.co2, inh ? 'Inspiración' : 'Espiración');
+  g.globalAlpha = 0.75;
+  g.font = `400 ${Math.round(17 * PX)}px ${FONT}`;
+  item(C.o2, 'Oxígeno (O₂)');
+  item(C.co2, 'Dióxido de carbono (CO₂)');
+  item(C.blood, 'Sangre');
+  g.restore();
+}
+
+function drawGrid() {
+  g.save();
+  g.globalAlpha = 0.5; g.strokeStyle = '#ffffff'; g.lineWidth = 1 / SC;
+  g.beginPath();
+  for (let x = 0; x <= LW; x += 50) { g.moveTo(x, 0); g.lineTo(x, LH); }
+  for (let y = 0; y <= LH; y += 50) { g.moveTo(0, y); g.lineTo(LW, y); }
+  g.stroke();
+  g.globalAlpha = 1; g.lineWidth = 3 / SC;
+  g.stroke(P_BODY); g.stroke(P_HEAD);
+  g.strokeStyle = '#ffd400';
+  for (const [x, y] of [[450, 140], CARINA, [300, 1017], [600, 1020], [450, 1150]]) {
+    g.beginPath(); g.moveTo(x - 18, y); g.lineTo(x + 18, y); g.moveTo(x, y - 18); g.lineTo(x, y + 18); g.stroke();
+  }
+  g.setTransform(1, 0, 0, 1, 0, 0);
+  g.fillStyle = '#ffd400'; g.font = `600 ${Math.round(20 * PX)}px ${FONT}`; g.textAlign = 'right';
+  if (!RENDER) g.fillText('Modo calibración (G para salir)', cv.width - 30 * PX, 40 * PX);
+  g.restore();
+}
+
+// ---------- Reloj, audio y teclado ----------
+let T = +P.get('t') || 0, last = performance.now(), audio = null;
+function restartAudio() { if (audio) { audio.currentTime = 0; audio.play().catch(() => {}); } }
+function tick(now) {
+  const dt = Math.min(0.1, (now - last) / 1000); last = now;
+  if (!state.paused) {
+    if (audio && !audio.paused && audio.currentTime < TOTAL) T = audio.currentTime;
+    else T += dt;
+    if (T >= TOTAL) { T -= TOTAL; restartAudio(); }
+  }
+  draw(T);
+  requestAnimationFrame(tick);
+}
+
+const help = document.getElementById('help');
+function showHelp(on) { help.style.display = on ? 'block' : 'none'; document.body.style.cursor = on ? 'auto' : 'none'; }
+addEventListener('keydown', e => {
+  const k = e.key.toLowerCase();
+  if (k === ' ') { state.paused = !state.paused; if (audio) state.paused ? audio.pause() : audio.play(); e.preventDefault(); }
+  else if (k === 'arrowright' || k === 'arrowleft') {
+    T = ((T + (k === 'arrowright' ? 5 : -5)) % TOTAL + TOTAL) % TOTAL;
+    if (audio) audio.currentTime = T;
+  }
+  else if (k >= '1' && k <= '6') { T = SCENES[+k - 1].a + 0.01; if (audio) audio.currentTime = T; }
+  else if (k === 'r') state.orient = ORIENTS[(ORIENTS.indexOf(state.orient) + 1) % ORIENTS.length];
+  else if (k === 'f') state.flip = !state.flip;
+  else if (k === 'l') state.labels = !state.labels;
+  else if (k === 'c') state.captions = !state.captions;
+  else if (k === 'g') state.grid = !state.grid;
+  else if (k === 'h') showHelp(help.style.display !== 'block');
+});
+addEventListener('dblclick', () => {
+  if (document.fullscreenElement) document.exitFullscreen(); else document.documentElement.requestFullscreen().catch(() => {});
+});
+addEventListener('dragover', e => e.preventDefault());
+addEventListener('drop', e => {
+  e.preventDefault();
+  const f = e.dataTransfer.files[0];
+  if (!f) return;
+  audio = new Audio(URL.createObjectURL(f));
+  T = 0; state.paused = false;
+  audio.play().catch(() => {});
+});
+addEventListener('resize', resize);
+
+resize();
+if (RENDER) {
+  window.renderAt = (tt, q) => { draw(tt); return cv.toDataURL('image/jpeg', q || 0.92); };
+  window.ready = true;
+} else {
+  showHelp(true);
+  setTimeout(() => showHelp(false), 6000);
+  requestAnimationFrame(tick);
+}
+</script>
+</body>
+</html>

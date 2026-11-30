@@ -1,0 +1,13 @@
+# Archivos del sistema
+.DS_Store
+
+# Carpetas que Unreal regenera solo; no se suben
+unreal/**/Binaries/
+unreal/**/Intermediate/
+unreal/**/Saved/
+unreal/**/DerivedDataCache/
+unreal/**/.vs/
+*.xcworkspace
+
+# Notas de trabajo locales
+CLAUDE.md
