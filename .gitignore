@@ -11,3 +11,6 @@ unreal/**/.vs/
 
 # Notas de trabajo locales
 CLAUDE.md
+
+# Respaldos automaticos de Blender
+*.blend1

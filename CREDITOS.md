@@ -19,7 +19,7 @@ Z-Anatomy se basa en BodyParts3D (Database Center for Life Science). Licencia: C
 
 ## Software
 
-- Unreal Engine 5.8 · Epic Games
+- Unreal Engine 5.5 · Epic Games
 - OBS Studio · OBS Project (GPL-2.0)
 - Audacity · Audacity Team (GPL-3.0)
 - Map Club · https://map.club
